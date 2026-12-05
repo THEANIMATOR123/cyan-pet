@@ -1,0 +1,73 @@
+name: Build and test Cyan Windows installer
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-installer.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Download private release payload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          Invoke-WebRequest -Headers $headers -Uri 'https://api.github.com/repos/THEANIMATOR123/cyan-pet/releases/assets/838015890' -OutFile payload.zip
+          if ((Get-FileHash payload.zip -Algorithm SHA256).Hash -ne '79F385498B73E7DEA49725F9B818063D9ED48D7D20D7DCD6DEC72ED0143028CF') { throw 'Wrong payload hash' }
+          Expand-Archive payload.zip -DestinationPath payload
+      - name: Compile Windows installer
+        shell: pwsh
+        run: |
+          @'
+          [Setup]
+          AppId={{D90AF2B6-F37A-40AA-B222-30C859B4D56E}
+          AppName=Cyan Pet
+          AppVersion=1.0
+          DefaultDirName={localappdata}\Programs\Cyan Pet
+          DefaultGroupName=Cyan Pet
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          OutputDir=output
+          OutputBaseFilename=Cyan-Pet-1.0-Windows-x64-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          UninstallDisplayIcon={app}\Cyan Pet.exe
+          [Files]
+          Source: "payload\Cyan Pet.exe"; DestDir: "{app}"; Flags: ignoreversion
+          [Icons]
+          Name: "{autoprograms}\Cyan Pet"; Filename: "{app}\Cyan Pet.exe"
+          [Run]
+          Filename: "{app}\Cyan Pet.exe"; Description: "Launch Cyan Pet"; Flags: nowait postinstall skipifsilent unchecked
+          '@ | Set-Content -Encoding UTF8 installer.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed: $LASTEXITCODE" }
+      - name: Test install and uninstall on Windows Server 2022
+        shell: pwsh
+        run: |
+          $setup = Resolve-Path output/Cyan-Pet-1.0-Windows-x64-Setup.exe
+          $dir = Join-Path $env:RUNNER_TEMP 'CyanPetInstallCheck'
+          $p = Start-Process $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install failed: $($p.ExitCode)" }
+          $installed = Join-Path $dir 'Cyan Pet.exe'
+          if (!(Test-Path $installed)) { throw 'Installed app is missing' }
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'payload/Cyan Pet.exe').Hash) { throw 'Installed app differs from source' }
+          $entries = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -eq 'Cyan Pet' }
+          if (-not $entries) { throw 'Apps and Features entry not found' }
+          $uninstaller = Join-Path $dir 'unins000.exe'
+          if (!(Test-Path $uninstaller)) { throw 'Uninstaller not found' }
+          $u = Start-Process $uninstaller -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Uninstall failed: $($u.ExitCode)" }
+          if (Test-Path $installed) { throw 'App still exists after uninstall' }
+          if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -eq 'Cyan Pet' }) { throw 'Uninstall entry still exists' }
+          Write-Host 'Windows install and uninstall passed.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cyan-Pet-Windows-Setup
+          path: output/Cyan-Pet-1.0-Windows-x64-Setup.exe
+          if-no-files-found: error
+          retention-days: 7
